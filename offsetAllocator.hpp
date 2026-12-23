@@ -1,7 +1,9 @@
+#pragma once
 // (C) Sebastian Aaltonen 2023
 // MIT License (see file: LICENSE)
+#include <memory>
 
-//#define USE_16_BIT_OFFSETS
+//#define USE_16_BIT_NODE_INDICES
 
 namespace OffsetAllocator
 {
@@ -9,8 +11,7 @@ namespace OffsetAllocator
     typedef unsigned short uint16;
     typedef unsigned int uint32;
 
-    // 16 bit offsets mode will halve the metadata storage cost
-    // But it only supports up to 65536 maximum allocation count
+    // 16-bit node indices reduce metadata storage. Offsets remain 32-bit.
 #ifdef USE_16_BIT_NODE_INDICES
     typedef uint16 NodeIndex;
 #else
@@ -26,15 +27,16 @@ namespace OffsetAllocator
     struct Allocation
     {
         static constexpr uint32 NO_SPACE = 0xffffffff;
+        static constexpr NodeIndex NO_METADATA = static_cast<NodeIndex>(~NodeIndex(0));
         
         uint32 offset = NO_SPACE;
-        NodeIndex metadata = NO_SPACE; // internal: node index
+        NodeIndex metadata = NO_METADATA; // internal: node index
     };
 
     struct StorageReport
     {
-        uint32 totalFreeSpace;
-        uint32 largestFreeRegion;
+        uint32 totalFreeSpace;    // Includes regions that can only be reused whole.
+        uint32 largestFreeRegion; // Lower bound rounded down to a bin size.
     };
 
     struct StorageReportFull
@@ -51,8 +53,16 @@ namespace OffsetAllocator
     class Allocator
     {
     public:
+        // maxAllocs is clamped to the number of non-sentinel node indices.
+#ifdef USE_16_BIT_NODE_INDICES
+        Allocator(uint32 size, uint32 maxAllocs = 65535);
+#else
         Allocator(uint32 size, uint32 maxAllocs = 128 * 1024);
-        Allocator(Allocator &&other);
+#endif
+        Allocator(const Allocator&) = delete;
+        Allocator& operator=(const Allocator&) = delete;
+        Allocator(Allocator &&other) noexcept;
+        Allocator& operator=(Allocator &&other) noexcept;
         ~Allocator();
         void reset();
         
@@ -64,20 +74,29 @@ namespace OffsetAllocator
         StorageReportFull storageReportFull() const;
         
     private:
-        uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
-        void removeNodeFromBin(uint32 nodeIndex);
+        struct Bin;
+        void insertNodeIntoBin(NodeIndex nodeIndex, uint32 size, uint32 dataOffset);
+        void unlinkNode(NodeIndex nodeIndex, uint32 binIndex);
+        void releaseNode(NodeIndex nodeIndex);
+        void linkBefore(NodeIndex idx, Bin& bin, NodeIndex next);
+        bool removeFromIndex(NodeIndex idx);
+        void detachFromBin(NodeIndex idx, Bin& bin);
+        void resizeIndex(uint32 target);
 
         struct Node
         {
-            static constexpr NodeIndex unused = 0xffffffff;
+            static constexpr NodeIndex unused = Allocation::NO_METADATA;
             
             uint32 dataOffset = 0;
             uint32 dataSize = 0;
-            NodeIndex binListPrev = unused;
-            NodeIndex binListNext = unused;
+            NodeIndex prev = unused;
+            NodeIndex next = unused; // Bin list or unused node stack
             NodeIndex neighborPrev = unused;
             NodeIndex neighborNext = unused;
-            bool used = false; // TODO: Merge as bit flag
+            // A real list link never points to itself. Spare nodes have a
+            // self prev and a stack next. Live nodes have two self links.
+            bool isFree(NodeIndex idx) const { return prev != idx; }
+            bool isUsed(NodeIndex idx) const { return next == idx; }
         };
     
         uint32 m_size;
@@ -86,10 +105,18 @@ namespace OffsetAllocator
 
         uint32 m_usedBinsTop;
         uint8 m_usedBins[NUM_TOP_BINS];
-        NodeIndex m_binIndices[NUM_LEAF_BINS];
+        struct Bin
+        {
+            NodeIndex head = Node::unused;
+            NodeIndex count = 0;
+        };
+        Bin m_bins[NUM_LEAF_BINS];
                 
-        Node* m_nodes;
-        NodeIndex* m_freeNodes;
-        uint32 m_freeOffset;
+        std::unique_ptr<Node[]> m_nodes;
+        NodeIndex m_freeHead;
+        uint32 m_spare;
+        uint32 m_indexed;
+        struct SizeIndex;
+        std::unique_ptr<SizeIndex> m_exact;
     };
 }

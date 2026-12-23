@@ -5,6 +5,20 @@ Uses 256 bins with 8 bit floating point distribution (3 bit mantissa + 5 bit exp
 
 The allocation metadata is stored in a separate data structure, making this allocator suitable for sub-allocating any resources, such as GPU heaps, buffers and arrays. Returns an offset to the first element of the allocated contiguous range.
 
+### Node capacity and exact fits
+
+`maxAllocs` limits the number of nodes shared by live allocations and free regions. With `USE_16_BIT_NODE_INDICES`, the allocator clamps this limit to 65,535 because index 65,535 marks an invalid node. Offsets and sizes remain 32-bit.
+
+Splitting a region requires a spare node. With spare nodes, the allocator uses the bin masks and doubly linked free lists. When all nodes are occupied, `allocate(size)` can still reuse an entire free region of exactly that size, including sizes between bin boundaries. Indexed regions of the same size sit together in the bin list. The exact-size table points to the first member of each group, so it needs no separate per-node links.
+
+The table splits a 32-bit size into fields of 12, 6, 6, 6 and 2 bits. The first field selects a directory entry. Up to three 64-entry pages lead to a four-entry page of node indices. Intermediate pages use 16-bit IDs even with 32-bit node indices. A shortcut skips two levels for common sizes and costs at most 8 KiB. All lookups have a fixed bound independent of the number of holes.
+
+The table covers a prefix of the node array. For capacity N and S spare nodes, the prefix length stays between max(0, N − 4S) and max(0, N − 2S). The index starts growing above 75% occupancy and can shrink to zero at 50%. A split consumes one spare and a merge returns at most two. Either operation adjusts coverage by at most four slots. At zero spares the entire array is covered. This keeps allocation and free worst-case O(1) without a scan at exhaustion.
+
+`reset()` reserves nodes and table pages up front. Allocation and free perform no heap allocations. The node array uses 24 bytes per slot with 32-bit indices and 16 bytes with 16-bit indices on the tested x64 builds. Page storage also depends on pool size. See the [benchmark results and memory measurements](benchmarks/README.md).
+
+`storageReport().totalFreeSpace` counts all free space, including regions that can only be reused whole. `largestFreeRegion` is the lower bound of the highest occupied bin. When no spare node exists, a request for that rounded size can still fail if no region matches it exactly.
+
 **Bin size table:**
 ```
 0->0 1->1 2->2 3->3 4->4 5->5 6->6 7->7 
