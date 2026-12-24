@@ -19,13 +19,31 @@
 #include <intrin.h>
 #endif
 
-#include <cmath>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define OA_USE_SSE2 1
+#else
+#define OA_USE_SSE2 0
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define OA_NOINLINE __attribute__((noinline))
+#define OA_FORCEINLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define OA_NOINLINE __declspec(noinline)
+#define OA_FORCEINLINE __forceinline
+#else
+#define OA_NOINLINE
+#define OA_FORCEINLINE inline
+#endif
+
 #include <cstring>
+#include <new>
 #include <utility>
 
 namespace OffsetAllocator
 {
-    inline uint32 lzcnt_nonzero(uint32 v)
+    OA_FORCEINLINE uint32 lzcnt_nonzero(uint32 v)
     {
 #ifdef _MSC_VER
         unsigned long retVal;
@@ -36,7 +54,7 @@ namespace OffsetAllocator
 #endif
     }
 
-    inline uint32 tzcnt_nonzero(uint32 v)
+    OA_FORCEINLINE uint32 tzcnt_nonzero(uint32 v)
     {
 #ifdef _MSC_VER
         unsigned long retVal;
@@ -47,75 +65,143 @@ namespace OffsetAllocator
 #endif
     }
 
+    OA_FORCEINLINE uint32 lzcnt64_nonzero(uint64_t v)
+    {
+#ifdef _MSC_VER
+        unsigned long retVal;
+        _BitScanReverse64(&retVal, v);
+        return 63 - retVal;
+#else
+        return static_cast<uint32>(__builtin_clzll(v));
+#endif
+    }
+
+    OA_FORCEINLINE uint32 tzcnt64_nonzero(uint64_t v)
+    {
+#ifdef _MSC_VER
+        unsigned long retVal;
+        _BitScanForward64(&retVal, v);
+        return retVal;
+#else
+        return static_cast<uint32>(__builtin_ctzll(v));
+#endif
+    }
+
+    inline uint32 isqrt64(uint64_t n)
+    {
+        if (n == 0) return 0;
+        uint32 shift = (63u - lzcnt64_nonzero(n)) & ~1u;
+        uint64_t x = uint64_t(1) << (shift >> 1);
+        for (;;) {
+            uint64_t y = (x + n / x) >> 1;
+            if (y >= x) return static_cast<uint32>(x);
+            x = y;
+        }
+    }
+
+    OA_FORCEINLINE uint32 hashSize(uint32 s, uint32 salt)
+    {
+        uint32 h = s ^ salt;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        h *= 0xc2b2ae35u;
+        h ^= h >> 16;
+        return h;
+    }
+
+    OA_FORCEINLINE uint8 hashTag(uint32 h)
+    {
+        return static_cast<uint8>((h & 0x7fu) | 0x80u);
+    }
+
+    OA_FORCEINLINE uint32 groupMatchMask(const uint8* ctrl, uint8 tag)
+    {
+#if OA_USE_SSE2
+        __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctrl));
+        __m128i t = _mm_set1_epi8(static_cast<char>(tag));
+        return static_cast<uint32>(_mm_movemask_epi8(_mm_cmpeq_epi8(g, t)));
+#else
+        uint32 mask = 0;
+        for (uint32 i = 0; i < 16; ++i)
+            if (ctrl[i] == tag) mask |= 1u << i;
+        return mask;
+#endif
+    }
+
+    OA_FORCEINLINE uint32 groupEmptyMask(const uint8* ctrl)
+    {
+#if OA_USE_SSE2
+        __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctrl));
+        return static_cast<uint32>(_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_setzero_si128())));
+#else
+        uint32 mask = 0;
+        for (uint32 i = 0; i < 16; ++i)
+            if (ctrl[i] == 0) mask |= 1u << i;
+        return mask;
+#endif
+    }
+
     namespace SmallFloat
     {
         static constexpr uint32 MANTISSA_BITS = 3;
         static constexpr uint32 MANTISSA_VALUE = 1u << MANTISSA_BITS;
         static constexpr uint32 MANTISSA_MASK = MANTISSA_VALUE - 1;
-    
-        // Bin sizes follow floating point (exponent + mantissa) distribution (piecewise linear log approx)
-        // This ensures that for each size class, the average overhead percentage stays the same
+
         uint32 uintToFloatRoundUp(uint32 size)
         {
             uint32 exp = 0;
             uint32 mantissa = 0;
-            
+
             if (size < MANTISSA_VALUE)
             {
-                // Denorm: 0..(MANTISSA_VALUE-1)
                 mantissa = size;
             }
             else
             {
-                // Normalized: Hidden high bit always 1. Not stored. Just like float.
                 uint32 leadingZeros = lzcnt_nonzero(size);
                 uint32 highestSetBit = 31 - leadingZeros;
-                
+
                 uint32 mantissaStartBit = highestSetBit - MANTISSA_BITS;
                 exp = mantissaStartBit + 1;
                 mantissa = (size >> mantissaStartBit) & MANTISSA_MASK;
-                
+
                 uint32 lowBitsMask = (1u << mantissaStartBit) - 1u;
-                
-                // Round up!
+
                 if ((size & lowBitsMask) != 0)
                     mantissa++;
             }
-            
-            return (exp << MANTISSA_BITS) + mantissa; // + allows mantissa->exp overflow for round up
+
+            return (exp << MANTISSA_BITS) + mantissa;
         }
 
         uint32 uintToFloatRoundDown(uint32 size)
         {
             uint32 exp = 0;
             uint32 mantissa = 0;
-            
+
             if (size < MANTISSA_VALUE)
             {
-                // Denorm: 0..(MANTISSA_VALUE-1)
                 mantissa = size;
             }
             else
             {
-                // Normalized: Hidden high bit always 1. Not stored. Just like float.
                 uint32 leadingZeros = lzcnt_nonzero(size);
                 uint32 highestSetBit = 31 - leadingZeros;
-                
+
                 uint32 mantissaStartBit = highestSetBit - MANTISSA_BITS;
                 exp = mantissaStartBit + 1;
                 mantissa = (size >> mantissaStartBit) & MANTISSA_MASK;
             }
-            
+
             return (exp << MANTISSA_BITS) | mantissa;
         }
-    
+
         uint32 floatToUint(uint32 floatValue)
         {
             uint32 exponent = floatValue >> MANTISSA_BITS;
             uint32 mantissa = floatValue & MANTISSA_MASK;
             if (exponent == 0)
             {
-                // Denorms
                 return mantissa;
             }
             else
@@ -125,6 +211,22 @@ namespace OffsetAllocator
                     return 0xffffffffu;
                 return (mantissa | MANTISSA_VALUE) << shift;
             }
+        }
+
+        // Valid only for binIndex < NUM_USED_BINS (0..239).
+        OA_FORCEINLINE uint32 floatToUintFast(uint32 floatValue)
+        {
+            uint32 exponent = floatValue >> MANTISSA_BITS;
+            uint32 mantissa = floatValue & MANTISSA_MASK;
+            if (exponent == 0) return mantissa;
+            return (mantissa | MANTISSA_VALUE) << (exponent - 1);
+        }
+
+        OA_FORCEINLINE bool sameBin(uint32 oldSize, uint32 newSize)
+        {
+            // Sizes in [0, 7] have 1-element bins; normalized bins share top 4 bits.
+            uint32 s = (oldSize < MANTISSA_VALUE) ? 0u : (28u - lzcnt_nonzero(oldSize));
+            return ((oldSize ^ newSize) >> s) == 0u;
         }
     }
 
@@ -137,157 +239,254 @@ namespace OffsetAllocator
         return tzcnt_nonzero(bitsAfter);
     }
 
-    // A 12:6:6:6:2 split keeps sparse leaves small. Only the last four
-    // entries need full node indices. All other links are 16-bit page IDs.
-    struct Allocator::SizeIndex
+    static inline uint32 computeNumGroups(uint32 size, uint32 capacity)
     {
-        static constexpr uint16 noPage = 0xffff;
-        struct Branch
-        {
-            uint16 slots[64];
-            uint16 count = 0;
-        };
-        struct Leaf
-        {
-            NodeIndex slots[4];
-            bool empty() const
-            {
-                return (slots[0] & slots[1] & slots[2] & slots[3]) == Node::unused;
-            }
-        };
+        // At most ceil(capacity/2) free regions can exist simultaneously,
+        // and k distinct sizes require at least k*(k-1)/2 total units.
+        uint32 regions = capacity / 2 + (capacity & 1);
+        uint32 sizeBound = 1u + isqrt64(uint64_t(2) * size);
+        uint32 maxDistinct = regions < sizeBound ? regions : sizeBound;
+        if (maxDistinct <= 1) return 0;
+        // Max load factor <= 66.7% with 16-slot interleaved SIMD groups.
+        uint32 minSlots = maxDistinct + (maxDistinct >> 1) + 1u;
+        return (minSlots + 15u) >> 4;
+    }
 
-        // Empty pages store the next available ID in their first slot.
-        // Taking and returning a page never needs to clear an array.
-        template<class Page>
-        struct Pool
-        {
-            std::unique_ptr<Page[]> pages;
-            uint16 first = 0;
+    OA_FORCEINLINE uint32 Allocator::hashGroup(uint32 h) const
+    {
+        return static_cast<uint32>((uint64_t(h) * m_numGroups) >> 32);
+    }
 
-            explicit Pool(uint32 count) : pages(new Page[count])
+    OA_FORCEINLINE NodeIndex Allocator::exactInsertHead(uint32 size, NodeIndex idx)
+    {
+        if (m_numGroups == 0) return Node::unused;
+        ExactGroup* groups = exactGroups();
+        uint32 h = hashSize(size, m_hashSalt);
+        uint8 tag = hashTag(h);
+        uint32 g = hashGroup(h);
+        for (;;)
+        {
+            ExactGroup& grp = groups[g];
+            uint32 match = groupMatchMask(grp.ctrl, tag);
+            while (match != 0)
             {
-                ASSERT(count <= noPage);
-                for (uint32 i = 0; i < count; ++i)
+                uint32 b = tzcnt_nonzero(match);
+                match &= match - 1;
+                NodeIndex cur = grp.slots[b];
+                if (m_nodes[cur].dataSize == size)
                 {
-                    std::memset(pages[i].slots, 0xff, sizeof(pages[i].slots));
-                    pages[i].slots[0] = i + 1 == count ? noPage : static_cast<uint16>(i + 1);
+                    grp.slots[b] = idx;
+                    return cur;
                 }
             }
-
-            uint16 take()
+            uint32 empty = groupEmptyMask(grp.ctrl);
+            if (empty != 0)
             {
-                ASSERT(first != noPage);
-                uint16 id = first;
-                first = static_cast<uint16>(pages[id].slots[0]);
-                std::memset(&pages[id].slots[0], 0xff, sizeof(pages[id].slots[0]));
-                return id;
+                uint32 b = tzcnt_nonzero(empty);
+                grp.ctrl[b] = tag;
+                grp.slots[b] = idx;
+                return Node::unused;
             }
+            if (++g == m_numGroups) g = 0;
+        }
+    }
 
-            void release(uint16& id)
+    OA_NOINLINE bool Allocator::exactRemoveHead(uint32 size, NodeIndex idx, NodeIndex replacement)
+    {
+        if (m_numGroups == 0) return false;
+        ExactGroup* groups = exactGroups();
+        uint32 h = hashSize(size, m_hashSalt);
+        uint8 tag = hashTag(h);
+        uint32 g = hashGroup(h);
+        for (;;)
+        {
+            ExactGroup& grp = groups[g];
+            uint32 match = groupMatchMask(grp.ctrl, tag);
+            while (match != 0)
             {
-                pages[id].slots[0] = first;
-                first = id;
-                id = noPage;
-            }
-        };
-
-        std::unique_ptr<uint16[]> directory;
-        Pool<Branch> branches;
-        Pool<Leaf> leaves;
-        uint32 directPages;
-
-        // k occupied prefixes of width W require at least W*k*(k-1)/2
-        // units of storage and at least k-1 separating live nodes. Even
-        // UINT32_MAX needs at most 46,341 leaves and 6,609 branch pages.
-        static uint32 pageBound(uint32 size, uint32 capacity, uint32 shift)
-        {
-            uint32 bound = 1 + static_cast<uint32>(std::sqrt(2.0 * (size >> shift)));
-            uint32 regions = capacity / 2 + capacity % 2;
-            return bound < regions ? bound : regions;
-        }
-
-        // Skip two levels for common sizes. Each direct entry covers 256
-        // sizes and costs two bytes. Cap this shortcut at 8 KiB and one
-        // entry per node so even small allocators stay small.
-        int firstLevel(uint32 size) const { return (size >> 8) < directPages ? 2 : 0; }
-
-        uint32 directorySlot(uint32 size) const
-        {
-            return firstLevel(size) == 2 ? size >> 8 : directPages + (size >> 20);
-        }
-
-        SizeIndex(uint32 size, uint32 capacity) :
-            branches(pageBound(size, capacity, 20) + pageBound(size, capacity, 14)
-                     + pageBound(size, capacity, 8)),
-            leaves(pageBound(size, capacity, 2)),
-            directPages(capacity < 4096 ? capacity : 4096)
-        {
-            uint32 count = directorySlot(size) + 1;
-            directory.reset(new uint16[count]);
-            std::memset(directory.get(), 0xff, sizeof(uint16) * count);
-        }
-
-        NodeIndex find(uint32 size) const
-        {
-            uint16 id = directory[directorySlot(size)];
-            for (int i = firstLevel(size); i < 3; ++i)
-            {
-                if (id == noPage) return Node::unused;
-                id = branches.pages[id].slots[(size >> (14 - 6 * i)) & 63];
-            }
-            return id == noPage ? Node::unused : leaves.pages[id].slots[size & 3];
-        }
-
-        NodeIndex& head(uint32 size)
-        {
-            uint16& root = directory[directorySlot(size)];
-            if (root == noPage) root = branches.take();
-            uint16 id = root;
-            for (int i = firstLevel(size); i < 3; ++i)
-            {
-                Branch& page = branches.pages[id];
-                uint16& child = page.slots[(size >> (14 - 6 * i)) & 63];
-                if (child == noPage)
+                uint32 b = tzcnt_nonzero(match);
+                match &= match - 1;
+                NodeIndex cur = grp.slots[b];
+                if (cur == idx)
                 {
-                    child = i == 2 ? leaves.take() : branches.take();
-                    ++page.count;
+                    if (replacement != Node::unused)
+                    {
+                        grp.slots[b] = replacement;
+                        return true;
+                    }
+                    if (groupEmptyMask(grp.ctrl) != 0)
+                    {
+                        grp.ctrl[b] = 0;
+                        return true;
+                    }
+                    // Rare full-group deletion: backward-shift across groups.
+                    uint32 holeG = g;
+                    uint32 holeB = b;
+                    uint32 scanG = (holeG + 1 == m_numGroups) ? 0 : holeG + 1;
+                    for (;;)
+                    {
+                        ExactGroup& scanGrp = groups[scanG];
+                        uint32 scanEmpty = groupEmptyMask(scanGrp.ctrl);
+                        uint32 occ = (~scanEmpty) & 0xffffu;
+                        while (occ != 0)
+                        {
+                            uint32 sb = tzcnt_nonzero(occ);
+                            occ &= occ - 1;
+                            NodeIndex moved = scanGrp.slots[sb];
+                            uint32 home = hashGroup(hashSize(m_nodes[moved].dataSize, m_hashSalt));
+                            uint32 distScan = (scanG >= home) ? (scanG - home) : (scanG + m_numGroups - home);
+                            uint32 distHole = (holeG >= home) ? (holeG - home) : (holeG + m_numGroups - home);
+                            if (distHole < distScan)
+                            {
+                                ExactGroup& holeGrp = groups[holeG];
+                                holeGrp.ctrl[holeB] = scanGrp.ctrl[sb];
+                                holeGrp.slots[holeB] = moved;
+                                holeG = scanG;
+                                holeB = sb;
+                                break;
+                            }
+                        }
+                        if (scanEmpty != 0)
+                        {
+                            groups[holeG].ctrl[holeB] = 0;
+                            return true;
+                        }
+                        if (++scanG == m_numGroups) scanG = 0;
+                    }
                 }
-                id = child;
+                if (m_nodes[cur].dataSize == size) return false;
             }
-            return leaves.pages[id].slots[size & 3];
+            if (groupEmptyMask(grp.ctrl) != 0)
+            {
+                ASSERT(false);
+                return false;
+            }
+            if (++g == m_numGroups) g = 0;
         }
+    }
 
-        // Only removing the first node of a group changes the table.
-        bool removeHead(uint32 size, NodeIndex idx, NodeIndex replacement)
+    // Single-probe find + remove/replace, inlined into allocateExact.
+    OA_FORCEINLINE NodeIndex Allocator::exactTake(uint32 size)
+    {
+        if (m_numGroups == 0) return Node::unused;
+        ExactGroup* groups = exactGroups();
+        uint32 h = hashSize(size, m_hashSalt);
+        uint8 tag = hashTag(h);
+        uint32 g = hashGroup(h);
+        for (;;)
         {
-            uint16* path[4];
-            int start = firstLevel(size);
-            path[start] = &directory[directorySlot(size)];
-            for (int i = start; i < 3; ++i)
+            ExactGroup& grp = groups[g];
+            uint32 match = groupMatchMask(grp.ctrl, tag);
+            while (match != 0)
             {
-                Branch& page = branches.pages[*path[i]];
-                path[i + 1] = &page.slots[(size >> (14 - 6 * i)) & 63];
+                uint32 b = tzcnt_nonzero(match);
+                match &= match - 1;
+                NodeIndex cur = grp.slots[b];
+                if (m_nodes[cur].dataSize == size)
+                {
+                    NodeIndex next = m_nodes[cur].next;
+                    if (next != Node::unused && m_nodes[next].dataSize == size)
+                    {
+                        grp.slots[b] = next;
+                        return cur;
+                    }
+                    if (groupEmptyMask(grp.ctrl) != 0)
+                    {
+                        grp.ctrl[b] = 0;
+                        return cur;
+                    }
+                    // Rare full-group deletion: backward-shift across groups.
+                    uint32 holeG = g;
+                    uint32 holeB = b;
+                    uint32 scanG = (holeG + 1 == m_numGroups) ? 0 : holeG + 1;
+                    for (;;)
+                    {
+                        ExactGroup& scanGrp = groups[scanG];
+                        uint32 scanEmpty = groupEmptyMask(scanGrp.ctrl);
+                        uint32 occ = (~scanEmpty) & 0xffffu;
+                        while (occ != 0)
+                        {
+                            uint32 sb = tzcnt_nonzero(occ);
+                            occ &= occ - 1;
+                            NodeIndex moved = scanGrp.slots[sb];
+                            uint32 home = hashGroup(hashSize(m_nodes[moved].dataSize, m_hashSalt));
+                            uint32 distScan = (scanG >= home) ? (scanG - home) : (scanG + m_numGroups - home);
+                            uint32 distHole = (holeG >= home) ? (holeG - home) : (holeG + m_numGroups - home);
+                            if (distHole < distScan)
+                            {
+                                ExactGroup& holeGrp = groups[holeG];
+                                holeGrp.ctrl[holeB] = scanGrp.ctrl[sb];
+                                holeGrp.slots[holeB] = moved;
+                                holeG = scanG;
+                                holeB = sb;
+                                break;
+                            }
+                        }
+                        if (scanEmpty != 0)
+                        {
+                            groups[holeG].ctrl[holeB] = 0;
+                            return cur;
+                        }
+                        if (++scanG == m_numGroups) scanG = 0;
+                    }
+                }
             }
-            Leaf& leaf = leaves.pages[*path[3]];
-            NodeIndex& entry = leaf.slots[size & 3];
-            if (entry != idx) return false;
-            entry = replacement;
-            if (replacement != Node::unused || !leaf.empty()) return true;
-
-            leaves.release(*path[3]);
-            for (int i = 2; i >= start; --i)
-            {
-                if (--branches.pages[*path[i]].count != 0) break;
-                branches.release(*path[i]);
-            }
-            return true;
+            if (groupEmptyMask(grp.ctrl) != 0) return Node::unused;
+            if (++g == m_numGroups) g = 0;
         }
-    };
+    }
+
+    OA_NOINLINE void Allocator::buildExactIndex()
+    {
+        if (m_numGroups > 0)
+        {
+            ExactGroup* groups = exactGroups();
+            for (uint32 g = 0; g < m_numGroups; ++g)
+            {
+                std::memset(groups[g].ctrl, 0, 16);
+            }
+        }
+        uint32 words = m_usedWords;
+        while (words != 0)
+        {
+            uint32 w = tzcnt_nonzero(words);
+            words &= words - 1;
+            uint64_t mask = m_usedBins[w];
+            while (mask != 0)
+            {
+                uint32 b = tzcnt64_nonzero(mask);
+                mask &= mask - 1;
+                uint32 binIndex = (w << 6) | b;
+                NodeIndex cur = m_binHeads[binIndex];
+                if (m_nodes[cur].next == Node::unused)
+                {
+                    exactInsertHead(m_nodes[cur].dataSize, cur);
+                    continue;
+                }
+                while (cur != Node::unused)
+                {
+                    NodeIndex nextCur = m_nodes[cur].next;
+                    NodeIndex head = exactInsertHead(m_nodes[cur].dataSize, cur);
+                    if (head != Node::unused && nextCur != head)
+                    {
+                        detachFromBin(cur, binIndex);
+                        linkBefore(cur, binIndex, head);
+                    }
+                    cur = nextCur;
+                }
+            }
+        }
+        m_exactActive = 1;
+        uint32 thresh = m_maxAllocs >> 4;
+        m_shrinkSpare = thresh > 16u ? thresh : 16u;
+    }
 
     Allocator::Allocator(uint32 size, uint32 maxAllocs) :
-        m_size(size),
+        m_nodes(nullptr),
         m_maxAllocs(maxAllocs > Node::unused ? Node::unused : maxAllocs),
-        m_nodes(nullptr)
+        m_size(size),
+        m_numGroups(0),
+        m_hashSalt(0)
     {
         reset();
     }
@@ -301,20 +500,25 @@ namespace OffsetAllocator
     {
         if (this == &other) return *this;
 
-        m_exact = std::move(other.m_exact);
-        m_spare = other.m_spare;
-        m_indexed = other.m_indexed;
-        m_size = other.m_size;
-        m_maxAllocs = other.m_maxAllocs;
-        m_freeStorage = other.m_freeStorage;
-        m_usedBinsTop = other.m_usedBinsTop;
-        m_nodes = std::move(other.m_nodes);
-        m_freeHead = other.m_freeHead;
+        ::operator delete(m_nodes);
+        m_nodes = other.m_nodes;
         std::memcpy(m_usedBins, other.m_usedBins, sizeof(m_usedBins));
-        std::memcpy(m_bins, other.m_bins, sizeof(m_bins));
+        m_usedWords = other.m_usedWords;
+        m_freeStorage = other.m_freeStorage;
+        m_spare = other.m_spare;
+        m_maxAllocs = other.m_maxAllocs;
+        m_freeHead = other.m_freeHead;
+        m_exactActive = other.m_exactActive;
+        m_shrinkSpare = other.m_shrinkSpare;
+        m_size = other.m_size;
+        m_numGroups = other.m_numGroups;
+        m_hashSalt = other.m_hashSalt;
+        std::memcpy(m_binHeads, other.m_binHeads, sizeof(m_binHeads));
 
+        other.m_nodes = nullptr;
         other.m_size = 0;
         other.m_maxAllocs = 0;
+        other.m_numGroups = 0;
         other.reset();
         return *this;
     }
@@ -322,23 +526,28 @@ namespace OffsetAllocator
     void Allocator::reset()
     {
         m_freeStorage = 0;
-        m_usedBinsTop = 0;
         m_freeHead = Node::unused;
-        std::memset(m_usedBins, 0, sizeof(m_usedBins));
-        for (Bin& bin : m_bins)
-            bin = {};
+        m_usedBins[0] = m_usedBins[1] = m_usedBins[2] = m_usedBins[3] = 0;
+        m_usedWords = 0;
+        std::memset(m_binHeads, 0xff, sizeof(m_binHeads));
 
-        m_nodes.reset();
-        m_exact.reset();
-        m_indexed = 0;
+        ::operator delete(m_nodes);
+        m_nodes = nullptr;
+        m_exactActive = 0;
         m_spare = 0;
+        m_numGroups = 0;
+        m_shrinkSpare = 0xffffffffu;
         if (m_maxAllocs == 0)
             return;
 
-        m_exact = std::make_unique<SizeIndex>(m_size, m_maxAllocs);
+        m_numGroups = computeNumGroups(m_size, m_maxAllocs);
+        std::size_t bytes = std::size_t(m_maxAllocs) * sizeof(Node)
+                          + std::size_t(m_numGroups) * sizeof(ExactGroup);
+        m_nodes = static_cast<Node*>(::operator new(bytes));
+        m_hashSalt = m_size ^ (m_maxAllocs * 0x9e3779b1u)
+                   ^ static_cast<uint32>(reinterpret_cast<uintptr_t>(m_nodes) >> 4);
+
         m_spare = m_maxAllocs - 1;
-        // Node 0 holds the initial region. Unused nodes form an intrusive stack.
-        m_nodes.reset(new Node[m_maxAllocs]);
         m_freeStorage = m_size;
         for (uint32 i = m_maxAllocs - 1; i > 0; --i)
         {
@@ -346,232 +555,419 @@ namespace OffsetAllocator
             m_nodes[i].next = m_freeHead;
             m_freeHead = static_cast<NodeIndex>(i);
         }
-        insertNodeIntoBin(0, m_size, 0);
-        if (m_spare == 0) resizeIndex(m_maxAllocs);
+        m_nodes[0].neighborPrev = Node::unused;
+        m_nodes[0].neighborNext = Node::unused;
+        insertNodeFast(0, m_size, 0);
     }
 
-    Allocator::~Allocator() = default;
-
-    // One split covers up to four more slots. Coalescing returns at most
-    // two spares and retires two slots per spare. Only duplicates need to
-    // move in the bin list when a slot crosses the index boundary.
-    void Allocator::resizeIndex(uint32 target)
+    Allocator::~Allocator()
     {
-        ASSERT((target > m_indexed ? target - m_indexed : m_indexed - target) <= 4);
-        while (m_indexed < target)
-        {
-            NodeIndex idx = static_cast<NodeIndex>(m_indexed++);
-            Node& node = m_nodes[idx];
-            if (!node.isFree(idx)) continue;
-            NodeIndex& head = m_exact->head(node.dataSize);
-            if (head != Node::unused && node.next != head)
-            {
-                Bin& bin = m_bins[SmallFloat::uintToFloatRoundDown(node.dataSize)];
-                detachFromBin(idx, bin);
-                linkBefore(idx, bin, head);
-            }
-            head = idx;
-        }
-        while (m_indexed > target)
-        {
-            NodeIndex idx = static_cast<NodeIndex>(--m_indexed);
-            Node& node = m_nodes[idx];
-            if (node.isFree(idx) && removeFromIndex(idx))
-            {
-                Bin& bin = m_bins[SmallFloat::uintToFloatRoundDown(node.dataSize)];
-                detachFromBin(idx, bin);
-                linkBefore(idx, bin, bin.head);
-            }
-        }
+        ::operator delete(m_nodes);
     }
 
-    Allocation Allocator::allocate(uint32 size)
+    OA_NOINLINE Allocation Allocator::allocateExact(uint32 size)
     {
-        uint32 binIndex;
-        NodeIndex nodeIndex;
-        if (m_freeHead == Node::unused) [[unlikely]]
+        if (!m_nodes || size > m_size) return {};
+        uint32 binIndex = SmallFloat::uintToFloatRoundDown(size);
+        NodeIndex nodeIndex = m_binHeads[binIndex];
+        if (nodeIndex == Node::unused) return {};
+
+        if (m_nodes[nodeIndex].dataSize == size)
         {
-            if (!m_exact || size > m_size) return {};
-            binIndex = SmallFloat::uintToFloatRoundDown(size);
-            nodeIndex = m_bins[binIndex].head;
-            if (nodeIndex == Node::unused) return {};
-            if (m_nodes[nodeIndex].dataSize != size)
+            Node& node = m_nodes[nodeIndex];
+            NodeIndex next = node.next;
+            if (m_exactActive)
             {
-                nodeIndex = m_exact->find(size);
-                if (nodeIndex == Node::unused) return {};
+                bool same = next != Node::unused && m_nodes[next].dataSize == size;
+                exactRemoveHead(size, nodeIndex, same ? next : Node::unused);
+            }
+            m_binHeads[binIndex] = next;
+            if (next != Node::unused)
+            {
+                m_nodes[next].prev = Node::unused;
+            }
+            else
+            {
+                uint32 w = binIndex >> 6;
+                if ((m_usedBins[w] &= ~(1ULL << (binIndex & 63))) == 0)
+                    m_usedWords &= ~(1u << w);
+            }
+            m_freeStorage -= size;
+            node.prev = node.next = nodeIndex;
+            return {.offset = node.dataOffset, .metadata = nodeIndex};
+        }
+
+        if (!m_exactActive) [[unlikely]]
+            buildExactIndex();
+        nodeIndex = exactTake(size);
+        if (nodeIndex == Node::unused) return {};
+
+        Node& node = m_nodes[nodeIndex];
+        NodeIndex prev = node.prev;
+        NodeIndex next = node.next;
+        if (prev == Node::unused)
+        {
+            m_binHeads[binIndex] = next;
+            if (next == Node::unused)
+            {
+                uint32 w = binIndex >> 6;
+                if ((m_usedBins[w] &= ~(1ULL << (binIndex & 63))) == 0)
+                    m_usedWords &= ~(1u << w);
             }
         }
         else
         {
-            // Rounding up guarantees every node in the chosen bin is large enough.
-            uint32 minBin = SmallFloat::uintToFloatRoundUp(size);
-            uint32 top = minBin >> TOP_BINS_INDEX_SHIFT;
-            uint32 leaf = findLowestSetBitAfter(m_usedBins[top], minBin & LEAF_BINS_INDEX_MASK);
-            if (leaf == Allocation::NO_SPACE)
-            {
-                top = findLowestSetBitAfter(m_usedBinsTop, top + 1);
-                if (top == Allocation::NO_SPACE) return {};
-                leaf = tzcnt_nonzero(m_usedBins[top]);
-            }
-            binIndex = (top << TOP_BINS_INDEX_SHIFT) | leaf;
-            nodeIndex = m_bins[binIndex].head;
+            m_nodes[prev].next = next;
         }
+        if (next != Node::unused) m_nodes[next].prev = prev;
 
-        unlinkNode(nodeIndex, binIndex);
         m_freeStorage -= size;
-#ifdef DEBUG_VERBOSE
-        printf("Free storage: %u (-%u) (allocate)\n", m_freeStorage, size);
-#endif
-        Node& node = m_nodes[nodeIndex];
-        uint32 remainder = node.dataSize - size;
-        node.dataSize = size;
         node.prev = node.next = nodeIndex;
-        if (remainder > 0)
-        {
-            ASSERT(m_freeHead != Node::unused);
-            NodeIndex newNodeIndex = m_freeHead;
-            m_freeHead = m_nodes[newNodeIndex].next;
-            insertNodeIntoBin(newNodeIndex, remainder, node.dataOffset + size);
-
-            // Link nodes next to each other so that we can merge them later if both are free
-            // And update the old next neighbor to point to the new node (in middle)
-            if (node.neighborNext != Node::unused) m_nodes[node.neighborNext].neighborPrev = newNodeIndex;
-            m_nodes[newNodeIndex].neighborPrev = nodeIndex;
-            m_nodes[newNodeIndex].neighborNext = node.neighborNext;
-            node.neighborNext = newNodeIndex;
-            --m_spare;
-            if (4ull * m_spare < m_maxAllocs - m_indexed) resizeIndex(m_maxAllocs - 4 * m_spare);
-        }
-        
         return {.offset = node.dataOffset, .metadata = nodeIndex};
     }
-    
+
+    OA_FORCEINLINE void Allocator::insertNodeFast(NodeIndex nodeIndex, uint32 size, uint32 dataOffset)
+    {
+        uint32 binIndex = SmallFloat::uintToFloatRoundDown(size);
+        Node& node = m_nodes[nodeIndex];
+        node.dataOffset = dataOffset;
+        node.dataSize = size;
+        NodeIndex head = m_binHeads[binIndex];
+        node.prev = Node::unused;
+        node.next = head;
+        if (head != Node::unused)
+        {
+            m_nodes[head].prev = nodeIndex;
+        }
+        else
+        {
+            uint32 w = binIndex >> 6;
+            m_usedBins[w] |= 1ULL << (binIndex & 63);
+            m_usedWords |= 1u << w;
+        }
+        m_binHeads[binIndex] = nodeIndex;
+    }
+
+    OA_NOINLINE void Allocator::insertNodeIndexed(NodeIndex nodeIndex, uint32 size, uint32 dataOffset)
+    {
+        uint32 binIndex = SmallFloat::uintToFloatRoundDown(size);
+        Node& node = m_nodes[nodeIndex];
+        node.dataOffset = dataOffset;
+        node.dataSize = size;
+        NodeIndex head = exactInsertHead(size, nodeIndex);
+        NodeIndex next = (head != Node::unused) ? head : m_binHeads[binIndex];
+        if (next == Node::unused)
+        {
+            uint32 w = binIndex >> 6;
+            m_usedBins[w] |= 1ULL << (binIndex & 63);
+            m_usedWords |= 1u << w;
+        }
+        linkBefore(nodeIndex, binIndex, next);
+    }
+
+    Allocation Allocator::allocate(uint32 size)
+    {
+        if (m_freeHead == Node::unused) [[unlikely]]
+            return allocateExact(size);
+
+        uint32 minBin = SmallFloat::uintToFloatRoundUp(size);
+        if (minBin >= NUM_USED_BINS) [[unlikely]] return {};
+
+        uint32 w = minBin >> 6;
+        uint64_t mask = m_usedBins[w] & (~0ULL << (minBin & 63));
+        if (mask == 0)
+        {
+            uint32 wordsAfter = m_usedWords & (~0u << (w + 1));
+            if (wordsAfter == 0) [[unlikely]] return {};
+            w = tzcnt_nonzero(wordsAfter);
+            mask = m_usedBins[w];
+        }
+        uint32 binIndex = (w << 6) | tzcnt64_nonzero(mask);
+        NodeIndex nodeIndex = m_binHeads[binIndex];
+        Node& node = m_nodes[nodeIndex];
+        uint32 remainder = node.dataSize - size;
+
+        if (remainder == 0)
+        {
+            if (m_exactActive) [[unlikely]]
+                removeFromIndex(nodeIndex);
+            NodeIndex next = node.next;
+            m_binHeads[binIndex] = next;
+            if (next != Node::unused)
+            {
+                m_nodes[next].prev = Node::unused;
+            }
+            else
+            {
+                if ((m_usedBins[w] &= ~(1ULL << (binIndex & 63))) == 0)
+                    m_usedWords &= ~(1u << w);
+            }
+            m_freeStorage -= size;
+            node.prev = node.next = nodeIndex;
+            return {.offset = node.dataOffset, .metadata = nodeIndex};
+        }
+
+        // In-place split: if the remainder stays in the same bin, keep the
+        // free node linked in place and hand a fresh node to the caller.
+        if (!m_exactActive && remainder >= SmallFloat::floatToUintFast(binIndex))
+        {
+            NodeIndex allocIdx = m_freeHead;
+            m_freeHead = m_nodes[allocIdx].next;
+            Node& allocNode = m_nodes[allocIdx];
+            uint32 offset = node.dataOffset;
+            NodeIndex prevNeighbor = node.neighborPrev;
+            allocNode.dataOffset = offset;
+            allocNode.dataSize = size;
+            allocNode.prev = allocIdx;
+            allocNode.next = allocIdx;
+            allocNode.neighborPrev = prevNeighbor;
+            allocNode.neighborNext = nodeIndex;
+            if (prevNeighbor != Node::unused) m_nodes[prevNeighbor].neighborNext = allocIdx;
+            node.neighborPrev = allocIdx;
+            node.dataOffset = offset + size;
+            node.dataSize = remainder;
+
+            m_freeStorage -= size;
+            --m_spare;
+            return {.offset = offset, .metadata = allocIdx};
+        }
+
+        if (m_exactActive) [[unlikely]]
+            removeFromIndex(nodeIndex);
+
+        NodeIndex next = node.next;
+        m_binHeads[binIndex] = next;
+        if (next != Node::unused)
+        {
+            m_nodes[next].prev = Node::unused;
+        }
+        else
+        {
+            if ((m_usedBins[w] &= ~(1ULL << (binIndex & 63))) == 0)
+                m_usedWords &= ~(1u << w);
+        }
+
+        m_freeStorage -= size;
+        uint32 offset = node.dataOffset;
+        node.dataSize = size;
+        node.prev = node.next = nodeIndex;
+
+        NodeIndex newNodeIndex = m_freeHead;
+        m_freeHead = m_nodes[newNodeIndex].next;
+        if (m_exactActive) [[unlikely]]
+            insertNodeIndexed(newNodeIndex, remainder, offset + size);
+        else
+            insertNodeFast(newNodeIndex, remainder, offset + size);
+
+        NodeIndex oldNext = node.neighborNext;
+        if (oldNext != Node::unused) m_nodes[oldNext].neighborPrev = newNodeIndex;
+        m_nodes[newNodeIndex].neighborPrev = nodeIndex;
+        m_nodes[newNodeIndex].neighborNext = oldNext;
+        node.neighborNext = newNodeIndex;
+        --m_spare;
+        return {.offset = offset, .metadata = nodeIndex};
+    }
+
     void Allocator::free(Allocation allocation)
     {
         ASSERT(allocation.metadata != Allocation::NO_METADATA);
-        if (!m_nodes || allocation.metadata == Allocation::NO_METADATA || allocation.metadata >= m_maxAllocs) return;
-        
+        if (allocation.metadata >= m_maxAllocs) [[unlikely]] return;
+
         NodeIndex nodeIndex = allocation.metadata;
         Node& node = m_nodes[nodeIndex];
-        
-        // Double delete check
+
         ASSERT(node.isUsed(nodeIndex));
-        if (!node.isUsed(nodeIndex)) return;
-        
-        // Merge with neighbors...
+        if (!node.isUsed(nodeIndex)) [[unlikely]] return;
+
         uint32 offset = node.dataOffset;
         uint32 size = node.dataSize;
         m_freeStorage += size;
-#ifdef DEBUG_VERBOSE
-        printf("Free storage: %u (+%u) (free)\n", m_freeStorage, size);
-#endif
-        
-        if ((node.neighborPrev != Node::unused) && m_nodes[node.neighborPrev].isFree(node.neighborPrev))
+
+        NodeIndex neighborPrev = node.neighborPrev;
+        NodeIndex neighborNext = node.neighborNext;
+        bool mergePrev = (neighborPrev != Node::unused) && m_nodes[neighborPrev].isFree(neighborPrev);
+        bool mergeNext = (neighborNext != Node::unused) && m_nodes[neighborNext].isFree(neighborNext);
+
+        if (!mergePrev && !mergeNext)
         {
-            // Previous (contiguous) free node: Change offset to previous node offset. Sum sizes
-            Node& prevNode = m_nodes[node.neighborPrev];
-            offset = prevNode.dataOffset;
-            size += prevNode.dataSize;
-            
-            ASSERT(prevNode.neighborNext == nodeIndex);
-            releaseNode(node.neighborPrev);
-            node.neighborPrev = prevNode.neighborPrev;
-        }
-        
-        if ((node.neighborNext != Node::unused) && m_nodes[node.neighborNext].isFree(node.neighborNext))
-        {
-            // Next (contiguous) free node: Offset remains the same. Sum sizes.
-            Node& nextNode = m_nodes[node.neighborNext];
-            size += nextNode.dataSize;
-            
-            ASSERT(nextNode.neighborPrev == nodeIndex);
-            releaseNode(node.neighborNext);
-            node.neighborNext = nextNode.neighborNext;
+            if (m_exactActive) [[unlikely]]
+                insertNodeIndexed(nodeIndex, size, offset);
+            else
+                insertNodeFast(nodeIndex, size, offset);
+            return;
         }
 
-        NodeIndex neighborNext = node.neighborNext;
-        NodeIndex neighborPrev = node.neighborPrev;
-        
-        if (m_indexed && m_spare > (m_maxAllocs - m_indexed) / 2)
-            resizeIndex(m_spare > m_maxAllocs / 2 ? 0 : m_maxAllocs - 2 * m_spare);
-        insertNodeIntoBin(nodeIndex, size, offset);
+        if (mergeNext && !mergePrev)
+        {
+            Node& nextNode = m_nodes[neighborNext];
+            ASSERT(nextNode.neighborPrev == nodeIndex);
+            uint32 newSize = size + nextNode.dataSize;
+            if (!m_exactActive && SmallFloat::sameBin(nextNode.dataSize, newSize))
+            {
+                nextNode.dataOffset = offset;
+                nextNode.dataSize = newSize;
+                nextNode.neighborPrev = neighborPrev;
+                if (neighborPrev != Node::unused) m_nodes[neighborPrev].neighborNext = neighborNext;
+                ++m_spare;
+                node.prev = nodeIndex;
+                node.next = m_freeHead;
+                m_freeHead = nodeIndex;
+                return;
+            }
+            size = newSize;
+            NodeIndex nextNext = nextNode.neighborNext;
+            releaseNode(neighborNext);
+            neighborNext = nextNext;
+        }
+        else if (mergePrev && !mergeNext)
+        {
+            Node& prevNode = m_nodes[neighborPrev];
+            ASSERT(prevNode.neighborNext == nodeIndex);
+            uint32 newSize = prevNode.dataSize + size;
+            if (!m_exactActive && SmallFloat::sameBin(prevNode.dataSize, newSize))
+            {
+                prevNode.dataSize = newSize;
+                prevNode.neighborNext = neighborNext;
+                if (neighborNext != Node::unused) m_nodes[neighborNext].neighborPrev = neighborPrev;
+                ++m_spare;
+                node.prev = nodeIndex;
+                node.next = m_freeHead;
+                m_freeHead = nodeIndex;
+                return;
+            }
+            offset = prevNode.dataOffset;
+            size = newSize;
+            NodeIndex prevPrev = prevNode.neighborPrev;
+            releaseNode(neighborPrev);
+            neighborPrev = prevPrev;
+        }
+        else
+        {
+            Node& prevNode = m_nodes[neighborPrev];
+            Node& nextNode = m_nodes[neighborNext];
+            ASSERT(prevNode.neighborNext == nodeIndex);
+            ASSERT(nextNode.neighborPrev == nodeIndex);
+            uint32 totalSize = prevNode.dataSize + size + nextNode.dataSize;
+            if (!m_exactActive && SmallFloat::sameBin(prevNode.dataSize, totalSize))
+            {
+                NodeIndex nextNext = nextNode.neighborNext;
+                releaseNode(neighborNext);
+                prevNode.dataSize = totalSize;
+                prevNode.neighborNext = nextNext;
+                if (nextNext != Node::unused) m_nodes[nextNext].neighborPrev = neighborPrev;
+                ++m_spare;
+                node.prev = nodeIndex;
+                node.next = m_freeHead;
+                m_freeHead = nodeIndex;
+                return;
+            }
+            if (!m_exactActive && SmallFloat::sameBin(nextNode.dataSize, totalSize))
+            {
+                uint32 newOffset = prevNode.dataOffset;
+                NodeIndex prevPrev = prevNode.neighborPrev;
+                releaseNode(neighborPrev);
+                nextNode.dataOffset = newOffset;
+                nextNode.dataSize = totalSize;
+                nextNode.neighborPrev = prevPrev;
+                if (prevPrev != Node::unused) m_nodes[prevPrev].neighborNext = neighborNext;
+                ++m_spare;
+                node.prev = nodeIndex;
+                node.next = m_freeHead;
+                m_freeHead = nodeIndex;
+                return;
+            }
+            offset = prevNode.dataOffset;
+            size = totalSize;
+            NodeIndex prevPrev = prevNode.neighborPrev;
+            NodeIndex nextNext = nextNode.neighborNext;
+            releaseNode(neighborPrev);
+            releaseNode(neighborNext);
+            neighborPrev = prevPrev;
+            neighborNext = nextNext;
+        }
+
+        if (m_spare > m_shrinkSpare) [[unlikely]]
+        {
+            m_exactActive = 0;
+            m_shrinkSpare = 0xffffffffu;
+        }
+
+        if (m_exactActive) [[unlikely]]
+            insertNodeIndexed(nodeIndex, size, offset);
+        else
+            insertNodeFast(nodeIndex, size, offset);
+
         node.neighborNext = neighborNext;
         node.neighborPrev = neighborPrev;
         if (neighborNext != Node::unused) m_nodes[neighborNext].neighborPrev = nodeIndex;
         if (neighborPrev != Node::unused) m_nodes[neighborPrev].neighborNext = nodeIndex;
     }
 
-    void Allocator::insertNodeIntoBin(NodeIndex nodeIndex, uint32 size, uint32 dataOffset)
-    {
-        uint32 binIndex = SmallFloat::uintToFloatRoundDown(size);
-        Bin& bin = m_bins[binIndex];
-        if (bin.count++ == 0)
-        {
-            uint32 top = binIndex >> TOP_BINS_INDEX_SHIFT;
-            m_usedBins[top] |= static_cast<uint8>(1u << (binIndex & LEAF_BINS_INDEX_MASK));
-            m_usedBinsTop |= 1u << top;
-        }
-
-        Node& node = m_nodes[nodeIndex];
-        node.dataOffset = dataOffset;
-        node.dataSize = size;
-        NodeIndex next = bin.head;
-        if (nodeIndex < m_indexed) [[unlikely]]
-        {
-            NodeIndex& head = m_exact->head(size);
-            if (head != Node::unused) next = head;
-            head = nodeIndex;
-        }
-        linkBefore(nodeIndex, bin, next);
-    }
-
-    // Indexed nodes of the same size form a contiguous group in the bin.
-    // Return true if the retiring node would leave a gap inside that group.
-    bool Allocator::removeFromIndex(NodeIndex idx)
+    OA_NOINLINE bool Allocator::removeFromIndex(NodeIndex idx)
     {
         const Node& node = m_nodes[idx];
-        bool same = node.next < m_indexed && m_nodes[node.next].dataSize == node.dataSize;
-        bool wasHead = m_exact->removeHead(node.dataSize, idx, same ? node.next : Node::unused);
+        bool same = node.next != Node::unused && m_nodes[node.next].dataSize == node.dataSize;
+        bool wasHead = exactRemoveHead(node.dataSize, idx, same ? node.next : Node::unused);
         return same && !wasHead;
     }
 
-    void Allocator::linkBefore(NodeIndex idx, Bin& bin, NodeIndex next)
+    void Allocator::linkBefore(NodeIndex idx, uint32 binIndex, NodeIndex next)
     {
         Node& node = m_nodes[idx];
-        NodeIndex prev = next == bin.head ? Node::unused : m_nodes[next].prev;
+        NodeIndex head = m_binHeads[binIndex];
+        NodeIndex prev = (next == head) ? Node::unused : m_nodes[next].prev;
         node.prev = prev;
         node.next = next;
-        if (prev == Node::unused) bin.head = idx;
+        if (prev == Node::unused) m_binHeads[binIndex] = idx;
         else m_nodes[prev].next = idx;
         if (next != Node::unused) m_nodes[next].prev = idx;
     }
 
-    void Allocator::detachFromBin(NodeIndex idx, Bin& bin)
+    void Allocator::detachFromBin(NodeIndex idx, uint32 binIndex)
     {
         Node& node = m_nodes[idx];
         NodeIndex next = node.next;
-        // The index, if active, is updated by the caller.
-        if (node.prev == Node::unused) bin.head = next;
+        if (node.prev == Node::unused) m_binHeads[binIndex] = next;
         else m_nodes[node.prev].next = next;
         if (next != Node::unused) m_nodes[next].prev = node.prev;
     }
 
-    void Allocator::unlinkNode(NodeIndex nodeIndex, uint32 binIndex)
+    OA_NOINLINE void Allocator::unlinkNodeSlow(NodeIndex nodeIndex, uint32 binIndex)
     {
-        if (nodeIndex < m_indexed) [[unlikely]] removeFromIndex(nodeIndex);
-        detachFromBin(nodeIndex, m_bins[binIndex]);
-        if (--m_bins[binIndex].count == 0)
+        if (m_exactActive) [[unlikely]] removeFromIndex(nodeIndex);
+        Node& node = m_nodes[nodeIndex];
+        NodeIndex prev = node.prev;
+        NodeIndex next = node.next;
+        if (prev == Node::unused)
         {
-            uint32 top = binIndex >> TOP_BINS_INDEX_SHIFT;
-            m_usedBins[top] &= static_cast<uint8>(~(1u << (binIndex & LEAF_BINS_INDEX_MASK)));
-            if (m_usedBins[top] == 0) m_usedBinsTop &= ~(1u << top);
+            m_binHeads[binIndex] = next;
+            if (next == Node::unused)
+            {
+                uint32 w = binIndex >> 6;
+                if ((m_usedBins[w] &= ~(1ULL << (binIndex & 63))) == 0)
+                    m_usedWords &= ~(1u << w);
+            }
         }
+        else
+        {
+            m_nodes[prev].next = next;
+        }
+        if (next != Node::unused) m_nodes[next].prev = prev;
     }
 
-    void Allocator::releaseNode(NodeIndex nodeIndex)
+    OA_FORCEINLINE void Allocator::releaseNode(NodeIndex nodeIndex)
     {
         Node& node = m_nodes[nodeIndex];
-        unlinkNode(nodeIndex, SmallFloat::uintToFloatRoundDown(node.dataSize));
+        if (!m_exactActive && node.prev != Node::unused) [[likely]]
+        {
+            NodeIndex next = node.next;
+            m_nodes[node.prev].next = next;
+            if (next != Node::unused) m_nodes[next].prev = node.prev;
+        }
+        else
+        {
+            unlinkNodeSlow(nodeIndex, SmallFloat::uintToFloatRoundDown(node.dataSize));
+        }
         ++m_spare;
         node.prev = nodeIndex;
         node.next = m_freeHead;
@@ -580,7 +976,7 @@ namespace OffsetAllocator
 
     uint32 Allocator::allocationSize(Allocation allocation) const
     {
-        if (!m_nodes || allocation.metadata == Allocation::NO_METADATA || allocation.metadata >= m_maxAllocs) return 0;
+        if (allocation.metadata >= m_maxAllocs) [[unlikely]] return 0;
         if (!m_nodes[allocation.metadata].isUsed(allocation.metadata)) return 0;
 
         return m_nodes[allocation.metadata].dataSize;
@@ -589,11 +985,11 @@ namespace OffsetAllocator
     StorageReport Allocator::storageReport() const
     {
         uint32 largestFreeRegion = 0;
-        if (m_usedBinsTop)
+        if (m_usedWords != 0)
         {
-            uint32 top = 31 - lzcnt_nonzero(m_usedBinsTop);
-            uint32 leaf = 31 - lzcnt_nonzero(m_usedBins[top]);
-            largestFreeRegion = SmallFloat::floatToUint((top << TOP_BINS_INDEX_SHIFT) | leaf);
+            uint32 w = 31u - lzcnt_nonzero(m_usedWords);
+            uint32 binIndex = (w << 6) | (63u - lzcnt64_nonzero(m_usedBins[w]));
+            largestFreeRegion = SmallFloat::floatToUint(binIndex);
             ASSERT(m_freeStorage >= largestFreeRegion);
         }
         return {.totalFreeSpace = m_freeStorage, .largestFreeRegion = largestFreeRegion};
@@ -602,9 +998,20 @@ namespace OffsetAllocator
     StorageReportFull Allocator::storageReportFull() const
     {
         StorageReportFull report;
-        for (uint32 i = 0; i < NUM_LEAF_BINS; i++)
+        for (uint32 i = 0; i < NUM_USED_BINS; ++i)
         {
-            report.freeRegions[i] = { .size = SmallFloat::floatToUint(i), .count = m_bins[i].count };
+            uint32 count = 0;
+            NodeIndex nodeIndex = m_binHeads[i];
+            while (nodeIndex != Node::unused)
+            {
+                nodeIndex = m_nodes[nodeIndex].next;
+                ++count;
+            }
+            report.freeRegions[i] = { .size = SmallFloat::floatToUint(i), .count = count };
+        }
+        for (uint32 i = NUM_USED_BINS; i < NUM_LEAF_BINS; ++i)
+        {
+            report.freeRegions[i] = { .size = 0xffffffffu, .count = 0 };
         }
         return report;
     }

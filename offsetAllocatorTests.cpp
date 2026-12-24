@@ -1810,4 +1810,246 @@ namespace offsetAllocatorTests
             runFuzzScenario(1024, 256, 10000, 0xC0FFEE04u, true);
         }
     }
+
+    TEST_CASE("in-place split keeps free node across same-bin and splits across cross-bin boundaries", "[offsetAllocator][inplace]")
+    {
+        // Bin 32 covers [64, 72); bin 33 covers [72, 80).
+        // Pool size 72 gives a same-bin remainder for size 0..8 and cross-bin for size 9+.
+        Allocator pool(72, 8);
+        Allocation z = pool.allocate(0);
+        REQUIRE(z.offset == 0);
+        REQUIRE(pool.allocationSize(z) == 0);
+
+        // Remainder 64 stays in bin 32 (exact binFloor == 64).
+        Allocation a = pool.allocate(8);
+        REQUIRE(a.offset == 0);
+        REQUIRE(pool.allocationSize(a) == 8);
+        REQUIRE(pool.storageReport().totalFreeSpace == 64);
+        REQUIRE(pool.storageReport().largestFreeRegion == 64);
+
+        // Remainder 63 crosses below binFloor (64 - 1 == 63 -> bin 31).
+        Allocation b = pool.allocate(1);
+        REQUIRE(b.offset == 8);
+        REQUIRE(pool.allocationSize(b) == 1);
+        REQUIRE(pool.storageReport().totalFreeSpace == 63);
+        REQUIRE(pool.storageReport().largestFreeRegion == 60);
+
+        pool.free(b);
+        pool.free(a);
+        pool.free(z);
+        REQUIRE(pool.storageReport().totalFreeSpace == 72);
+        Allocation all = pool.allocate(72);
+        REQUIRE(all.offset == 0);
+        pool.free(all);
+    }
+
+    TEST_CASE("in-place coalesce handles prev-only, next-only, both-sides, and cross-bin", "[offsetAllocator][inplace]")
+    {
+        // Bin 32 covers [64, 72). Create holes inside bin 32 with small adjacent blocks.
+        SECTION("prev-only and next-only same-bin")
+        {
+            Allocator pool(256, 16);
+            Allocation g0 = pool.allocate(1);
+            Allocation h = pool.allocate(64);
+            Allocation r = pool.allocate(3);   // 64 + 3 = 67 (still bin 32)
+            Allocation l = pool.allocate(2);   // 2 + 67 = 69 (still bin 32)
+            Allocation wall = pool.allocate(1);
+            REQUIRE(l.offset == 68);
+            REQUIRE(wall.offset == 70);
+
+            // Free right neighbor first then free h: prev-only? Wait: h is at 1..65, r at 65..68.
+            pool.free(h);
+            pool.free(r); // merges with prev (h) -> 67, same bin 32
+            REQUIRE(pool.storageReport().totalFreeSpace == 256 - 1 - 2 - 1);
+            REQUIRE(pool.allocationSize(r) == 0);
+#ifndef DEBUG
+            pool.free(r); // double-free after in-place prev coalesce must be ignored
+            REQUIRE(pool.storageReport().totalFreeSpace == 256 - 1 - 2 - 1);
+#endif
+            pool.free(l); // merges with prev -> 69, same bin 32
+            pool.free(g0); // merges with next -> 70, same bin 32
+#ifndef DEBUG
+            pool.free(g0); // double-free after in-place next coalesce must be ignored
+            REQUIRE(pool.storageReport().totalFreeSpace == 256 - 1);
+#endif
+            pool.free(wall);
+            REQUIRE(pool.storageReport().totalFreeSpace == 256);
+            Allocation all = pool.allocate(256);
+            REQUIRE(all.offset == 0);
+            pool.free(all);
+        }
+
+        SECTION("both-sides same-bin and cross-bin")
+        {
+            Allocator pool(256, 16);
+            Allocation g0 = pool.allocate(1);
+            Allocation p = pool.allocate(64);  // bin 32
+            Allocation m = pool.allocate(2);   // 64 + 2 + 2 = 68 (bin 32, sameBin as prev & next)
+            Allocation n = pool.allocate(2);
+            Allocation w = pool.allocate(4);   // +4 = 72 (crosses into bin 33!)
+            Allocation g1 = pool.allocate(1);
+            pool.free(p);
+            pool.free(n);
+            pool.free(m); // both-sides same-bin via prev
+            REQUIRE(pool.allocationSize(m) == 0);
+#ifndef DEBUG
+            pool.free(m); // double-free after both-sides in-place coalesce
+#endif
+            REQUIRE(pool.storageReport().totalFreeSpace == 256 - 1 - 4 - 1);
+            pool.free(w); // crosses into bin 33 (72)
+            pool.free(g0);
+            pool.free(g1);
+            REQUIRE(pool.storageReport().totalFreeSpace == 256);
+            REQUIRE(pool.allocate(256).offset == 0);
+        }
+
+        SECTION("both-sides same-bin via next when prev is smaller")
+        {
+            Allocator pool(256, 16);
+            Allocation g0 = pool.allocate(1);
+            Allocation p = pool.allocate(2);   // bin 2
+            Allocation m = pool.allocate(2);   // mid
+            Allocation n = pool.allocate(64);  // bin 32 -> total 68 stays in bin 32!
+            Allocation g1 = pool.allocate(1);
+            pool.free(p);
+            pool.free(n);
+            pool.free(m); // both-sides same-bin via next
+            REQUIRE(pool.storageReport().totalFreeSpace == 256 - 2);
+            pool.free(g0);
+            pool.free(g1);
+            REQUIRE(pool.storageReport().totalFreeSpace == 256);
+            REQUIRE(pool.allocate(256).offset == 0);
+        }
+    }
+
+    TEST_CASE("exact-fit table handles full-group overflow and cross-group deletion", "[offsetAllocator][exact]")
+    {
+        // 30 distinct sizes in [1024, 1054) + 30 1-byte guards => 60 slots (30 free regions).
+        // With maxDistinct = 30, minSlots = 46 => m_numGroups = 3 (48 slots, forced group overflow).
+        constexpr uint32 count = 30;
+        std::vector<uint32> sizes(count);
+        uint32 capacity = 0;
+        for (uint32 i = 0; i < count; ++i)
+        {
+            sizes[i] = 1024u + i;
+            capacity += sizes[i] + 1u;
+        }
+        // End on a bin boundary so the final block can be taken without a split.
+        std::swap(sizes.front(), sizes.back());
+        Allocator pool(capacity, 2 * count);
+        std::vector<Allocation> holes(count), guards(count);
+        for (uint32 i = 0; i < count; ++i)
+        {
+            holes[i] = pool.allocate(sizes[i]);
+            guards[i] = pool.allocate(1);
+            REQUIRE(holes[i].offset != Allocation::NO_SPACE);
+            REQUIRE(guards[i].offset != Allocation::NO_SPACE);
+        }
+        REQUIRE(pool.storageReport().totalFreeSpace == 0);
+
+        // Repeat with several different free/refill permutations to stress group shifts.
+        std::mt19937 rng(0x5EED1234u);
+        for (int pass = 0; pass < 8; ++pass)
+        {
+            std::vector<uint32> freeOrder(count), allocOrder(count);
+            for (uint32 i = 0; i < count; ++i) freeOrder[i] = allocOrder[i] = i;
+            std::shuffle(freeOrder.begin(), freeOrder.end(), rng);
+            std::shuffle(allocOrder.begin(), allocOrder.end(), rng);
+
+            for (uint32 idx : freeOrder) pool.free(holes[idx]);
+            REQUIRE(pool.storageReport().totalFreeSpace == capacity - count);
+            requireNoSpace(pool.allocate(1024u + count)); // miss must return NO_SPACE
+
+            for (uint32 idx : allocOrder)
+            {
+                Allocation b = pool.allocate(sizes[idx]);
+                REQUIRE(b.offset == holes[idx].offset);
+                REQUIRE(pool.allocationSize(b) == sizes[idx]);
+                holes[idx] = b;
+            }
+            REQUIRE(pool.storageReport().totalFreeSpace == 0);
+        }
+
+        for (uint32 i = 0; i < count; ++i)
+        {
+            pool.free(holes[i]);
+            pool.free(guards[i]);
+        }
+        REQUIRE(pool.storageReport().totalFreeSpace == capacity);
+    }
+
+    TEST_CASE("exact-fit index handles zero-to-one spare oscillation and hysteresis rebuild", "[offsetAllocator][exact]")
+    {
+        // maxAllocs = 128 => shrink threshold = max(16, 128/16) = 16.
+        constexpr uint32 n = 64;
+        constexpr uint32 base = 131072u;
+        uint32 capacity = 0;
+        std::vector<uint32> sizes(n);
+        for (uint32 i = 0; i < n; ++i)
+        {
+            sizes[i] = base + i;
+            capacity += sizes[i] + 1u;
+        }
+        // End on a bin boundary so the final block can be taken without a split.
+        std::swap(sizes.front(), sizes.back());
+        Allocator pool(capacity, 2 * n);
+        std::vector<Allocation> holes(n), guards(n);
+        for (uint32 i = 0; i < n; ++i)
+        {
+            holes[i] = pool.allocate(sizes[i]);
+            guards[i] = pool.allocate(1);
+            REQUIRE(holes[i].offset != Allocation::NO_SPACE);
+            REQUIRE(guards[i].offset != Allocation::NO_SPACE);
+        }
+
+        // Cycle 1: activate index at 0 spares, oscillate between 0 and 2 spares.
+        for (int iter = 0; iter < 16; ++iter)
+        {
+            uint32 a = (iter * 7) % n;
+            uint32 b = (iter * 11 + 3) % n;
+            if (a == b) b = (b + 1) % n;
+            pool.free(holes[a]);
+            pool.free(holes[b]);
+            // Trigger exact-fit lookup across non-head sizes while active.
+            Allocation ra = pool.allocate(sizes[a]);
+            Allocation rb = pool.allocate(sizes[b]);
+            REQUIRE(ra.offset == holes[a].offset);
+            REQUIRE(rb.offset == holes[b].offset);
+            holes[a] = ra;
+            holes[b] = rb;
+        }
+
+        // Free a contiguous prefix (indices 0..19, 19 guards merged => >= 19 spares > shrink threshold 16).
+        for (uint32 i = 0; i < 20; ++i)
+        {
+            pool.free(holes[i]);
+            if (i < 19) pool.free(guards[i]);
+        }
+        // Refill the contiguous prefix back to 0 spares (ending on guards[19] boundary).
+        for (uint32 i = 0; i < 20; ++i)
+        {
+            uint32 sz = (i == 19) ? sizes[19] : sizes[i];
+            holes[i] = pool.allocate(sz);
+            REQUIRE(holes[i].offset != Allocation::NO_SPACE);
+            if (i < 19)
+            {
+                guards[i] = pool.allocate(1);
+                REQUIRE(guards[i].offset != Allocation::NO_SPACE);
+            }
+        }
+        // Exercise exact-fit lookup across all 64 distinct sizes after rebuild.
+        for (uint32 i = 0; i < n; ++i) pool.free(holes[i]);
+        for (uint32 i = n; i > 0; --i)
+        {
+            Allocation r = pool.allocate(sizes[i - 1]);
+            REQUIRE(r.offset == holes[i - 1].offset);
+            holes[i - 1] = r;
+        }
+        for (uint32 i = 0; i < n; ++i)
+        {
+            pool.free(holes[i]);
+            pool.free(guards[i]);
+        }
+        REQUIRE(pool.storageReport().totalFreeSpace == capacity);
+    }
 }

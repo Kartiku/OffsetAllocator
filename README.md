@@ -9,13 +9,13 @@ The allocation metadata is stored in a separate data structure, making this allo
 
 `maxAllocs` limits the number of nodes shared by live allocations and free regions. With `USE_16_BIT_NODE_INDICES`, the allocator clamps this limit to 65,535 because index 65,535 marks an invalid node. Offsets and sizes remain 32-bit.
 
-Splitting a region requires a spare node. With spare nodes, the allocator uses the bin masks and doubly linked free lists. When all nodes are occupied, `allocate(size)` can still reuse an entire free region of exactly that size, including sizes between bin boundaries. Indexed regions of the same size sit together in the bin list. The exact-size table points to the first member of each group, so it needs no separate per-node links.
+The allocator tracks only the 240 reachable bins (`0..239`) with a 4 × 64-bit bitmap plus a 4-bit word summary mask, keeping `sizeof(Allocator)` to 1,040 bytes with 32-bit indices and 560 bytes with 16-bit indices on the tested x64 builds (smaller than the original 1,096 / 584 bytes). When a split or single/two-sided coalesce keeps the free region in the same bin, the existing free node is updated in place without unlinking or reinserting it.
 
-The table splits a 32-bit size into fields of 12, 6, 6, 6 and 2 bits. The first field selects a directory entry. Up to three 64-entry pages lead to a four-entry page of node indices. Intermediate pages use 16-bit IDs even with 32-bit node indices. A shortcut skips two levels for common sizes and costs at most 8 KiB. All lookups have a fixed bound independent of the number of holes.
+Splitting a region requires a spare node. With spare nodes, the allocator uses the bin bitmap and doubly linked free lists with zero indexing overhead. When all nodes are occupied, `allocate(size)` can still reuse an entire free region of exactly that size, including sizes between bin boundaries. If the requested size is not already at the bin head, the allocator lazily builds a preallocated, interleaved 16-slot SIMD SwissTable exact-size index from the occupied bins in one pass (with `ctrl[16]` tags and `slots[16]` node indices). Equal-size regions are grouped together in the bin list so the table stores only the first member of each group and needs no separate per-node links.
 
-The table covers a prefix of the node array. For capacity N and S spare nodes, the prefix length stays between max(0, N − 4S) and max(0, N − 2S). The index starts growing above 75% occupancy and can shrink to zero at 50%. A split consumes one spare and a merge returns at most two. Either operation adjusts coverage by at most four slots. At zero spares the entire array is covered. This keeps allocation and free worst-case O(1) without a scan at exhaustion.
+Once activated, the index stays active with hysteresis until spare count exceeds `max(16, maxAllocs / 16)`, keeping exact-fit churn amortized O(1) even under `0 <-> 1` spare oscillation. (An incremental bounded-step variant was also benchmarked; see [benchmarks/README.md](benchmarks/README.md) for the exact tradeoffs.)
 
-`reset()` reserves nodes and table pages up front. Allocation and free perform no heap allocations. The node array uses 24 bytes per slot with 32-bit indices and 16 bytes with 16-bit indices on the tested x64 builds. Page storage also depends on pool size. See the [benchmark results and memory measurements](benchmarks/README.md).
+`reset()` reserves nodes and exact-size table storage in a **single** heap allocation (`24 B/slot` plus bounded SwissTable storage in 32-bit mode; `16 B/slot` plus table in 16-bit mode). Allocation and free perform no heap allocations. Across all tested scenarios, heap memory, object size, and total memory are strictly smaller than both the original commit (`3610a73`) and the paged-index commit (`3781e93`).
 
 `storageReport().totalFreeSpace` counts all free space, including regions that can only be reused whole. `largestFreeRegion` is the lower bound of the highest occupied bin. When no spare node exists, a request for that rounded size can still fail if no region matches it exactly.
 
@@ -54,7 +54,34 @@ The table covers a prefix of the node array. For capacity N and S spare nodes, t
 ```
 
 ## Integration
-CMakeLists.txt exists for cmake folder include. Alternatively, just copy the OffsetAllocator.cpp and OffsetAllocator.hpp in your project. No other files are needed.
+`CMakeLists.txt` defines the `offsetAllocator` C++20 library target for `add_subdirectory` inclusion. Alternatively, just copy `offsetAllocator.cpp` and `offsetAllocator.hpp` into your project. No other files are needed.
+
+### Building and Testing (CMake)
+
+When built standalone, `CMakeLists.txt` enables unit tests and single-build benchmark targets by default via `OFFSET_ALLOCATOR_BUILD_TESTS` and `OFFSET_ALLOCATOR_BUILD_BENCHMARKS` (both default to `OFF` when consumed via `add_subdirectory`):
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+
+# Debug builds define DEBUG to enable internal assertions
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+CTest runs both `offsetAllocatorTests` (32-bit `NodeIndex`) and `offsetAllocatorTests16` (`USE_16_BIT_NODE_INDICES`).
+
+To run standalone benchmarks (pass `exact` to include exhausted/exact-fit workloads; append `16` to target names for 16-bit indices):
+
+```powershell
+./build/Release/offsetAllocatorBench.exe exact
+./build/Release/offsetAllocatorMemory.exe exact
+./build/Release/offsetAllocatorBench16.exe exact
+./build/Release/offsetAllocatorMemory16.exe exact
+```
+
+See [benchmarks/README.md](benchmarks/README.md) for multi-commit A/B comparisons with CPU pinning via `benchmarks/run.ps1`.
 
 ## How to use
 

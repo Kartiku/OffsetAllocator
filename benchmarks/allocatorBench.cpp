@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <vector>
@@ -16,10 +17,10 @@ using namespace OffsetAllocator;
 using Clock = std::chrono::steady_clock;
 using Blocks = std::vector<Allocation>;
 
-static void check(bool ok)
+static void check(bool ok, const char* msg = "Unexpected allocation outcome")
 {
     if (!ok) {
-        std::fprintf(stderr, "Unexpected allocation outcome\n");
+        std::fprintf(stderr, "%s\n", msg);
         std::exit(1);
     }
 }
@@ -65,6 +66,50 @@ static void linear()
     release.report("linear", "free");
 }
 
+static void linearFifo()
+{
+    constexpr uint32 n = 8192;
+    Allocator pool(1u << 20, n + 4);
+    Blocks blocks(n);
+    Timing alloc, release;
+    for (int round = 0; round < 16; ++round) {
+        alloc.batch(n, [&] {
+            for (auto& b : blocks) b = pool.allocate(64);
+        });
+        for (uint32 i = 0; i < n; ++i) check(blocks[i].offset == i * 64, "linearFifo offset");
+        release.batch(n, [&] {
+            for (uint32 i = 0; i < n; ++i) pool.free(blocks[i]);
+        });
+        check(pool.storageReport().totalFreeSpace == 1u << 20, "linearFifo free");
+    }
+    alloc.report("linear_fifo", "allocate");
+    release.report("linear_fifo", "free");
+}
+
+static void linearRandom()
+{
+    constexpr uint32 n = 8192;
+    Allocator pool(1u << 20, n + 4);
+    Blocks blocks(n);
+    std::vector<uint32> order(n);
+    for (uint32 i = 0; i < n; ++i) order[i] = i;
+    std::mt19937 rng(987654);
+    Timing alloc, release;
+    for (int round = 0; round < 16; ++round) {
+        alloc.batch(n, [&] {
+            for (auto& b : blocks) b = pool.allocate(64);
+        });
+        for (uint32 i = 0; i < n; ++i) check(blocks[i].offset == i * 64, "linearRandom offset");
+        std::shuffle(order.begin(), order.end(), rng);
+        release.batch(n, [&] {
+            for (uint32 idx : order) pool.free(blocks[idx]);
+        });
+        check(pool.storageReport().totalFreeSpace == 1u << 20, "linearRandom free");
+    }
+    alloc.report("linear_random", "allocate");
+    release.report("linear_random", "free");
+}
+
 static void mixed()
 {
     constexpr uint32 live = 8192, n = 512, capacity = 128u << 20;
@@ -76,7 +121,7 @@ static void mixed()
     for (uint32 i = 0; i < live; ++i) {
         slots[i] = i;
         active[i] = pool.allocate(nextSize());
-        check(active[i].offset != Allocation::NO_SPACE);
+        check(active[i].offset != Allocation::NO_SPACE, "realisticGpu init");
     }
     Timing alloc, release;
     for (int round = 0; round < 256; ++round) {
@@ -92,14 +137,134 @@ static void mixed()
             for (uint32 i = 0; i < n; ++i) batch[i] = pool.allocate(sizes[i]);
         });
         for (uint32 i = 0; i < n; ++i) {
-            check(batch[i].offset != Allocation::NO_SPACE);
+            check(batch[i].offset != Allocation::NO_SPACE, "realisticGpu alloc");
             active[slots[i]] = batch[i];
         }
     }
     for (auto b : active) pool.free(b);
-    check(pool.storageReport().totalFreeSpace == capacity);
+    check(pool.storageReport().totalFreeSpace == capacity, "realisticGpu free");
     alloc.report("mixed", "allocate");
     release.report("mixed", "free");
+}
+
+// 2 GiB pool with log-uniform GPU-style allocations (256 B to 4 MiB, aligned to 256 B).
+static void realisticGpu()
+{
+    constexpr uint32 live = 4096, n = 512, capacity = 2u << 30, maxSlots = 16384;
+    Allocator pool(capacity, maxSlots);
+    std::mt19937 rng(271828);
+    Blocks active(live), batch(n);
+    std::vector<uint32> sizes(n), slots(live);
+    auto nextSize = [&] {
+        // Log-uniform exponent in [8, 18] (256 B .. 256 KiB) plus occasional larger up to 4 MiB.
+        uint32 r = rng() % 100;
+        if (r < 96) {
+            uint32 shift = 8 + (rng() % 10); // 256 B .. 128 KiB
+            uint32 base = 1u << shift;
+            uint32 frac = rng() % base;
+            return ((base + frac) & ~255u);
+        } else {
+            uint32 shift = 18 + (rng() % 4); // 256 KiB .. 2 MiB
+            uint32 base = 1u << shift;
+            uint32 frac = rng() % base;
+            return ((base + frac) & ~255u);
+        }
+    };
+    for (uint32 i = 0; i < live; ++i) {
+        slots[i] = i;
+        active[i] = pool.allocate(nextSize());
+        check(active[i].offset != Allocation::NO_SPACE, "realisticGpu init");
+    }
+    Timing alloc, release;
+    for (int round = 0; round < 256; ++round) {
+        for (uint32 i = 0; i < n; ++i) {
+            std::swap(slots[i], slots[i + rng() % (live - i)]);
+            batch[i] = active[slots[i]];
+            sizes[i] = nextSize();
+        }
+        release.batch(n, [&] {
+            for (auto b : batch) pool.free(b);
+        });
+        alloc.batch(n, [&] {
+            for (uint32 i = 0; i < n; ++i) batch[i] = pool.allocate(sizes[i]);
+        });
+        for (uint32 i = 0; i < n; ++i) {
+            check(batch[i].offset != Allocation::NO_SPACE, "realisticGpu alloc");
+            active[slots[i]] = batch[i];
+        }
+    }
+    for (auto b : active) pool.free(b);
+    check(pool.storageReport().totalFreeSpace == capacity, "realisticGpu free");
+    alloc.report("realistic_gpu", "allocate");
+    release.report("realistic_gpu", "free");
+}
+
+// High node-slot occupancy (~76-82%) crossing exact-index activation threshold under churn.
+static void highOccMixed()
+{
+    constexpr uint32 maxSlots = 16384, live = 11000, n = 512, capacity = 128u << 20;
+    Allocator pool(capacity, maxSlots);
+    std::mt19937 rng(161803);
+    Blocks active(live), batch(n);
+    std::vector<uint32> sizes(n), slots(live);
+    auto nextSize = [&] { return (1u + rng() % 256) * 16; };
+    for (uint32 i = 0; i < live; ++i) {
+        slots[i] = i;
+        active[i] = pool.allocate(nextSize());
+        check(active[i].offset != Allocation::NO_SPACE, "highOccMixed init");
+    }
+    Timing alloc, release;
+    for (int round = 0; round < 256; ++round) {
+        for (uint32 i = 0; i < n; ++i) {
+            std::swap(slots[i], slots[i + rng() % (live - i)]);
+            batch[i] = active[slots[i]];
+            sizes[i] = nextSize();
+        }
+        release.batch(n, [&] {
+            for (auto b : batch) pool.free(b);
+        });
+        alloc.batch(n, [&] {
+            for (uint32 i = 0; i < n; ++i) batch[i] = pool.allocate(sizes[i]);
+        });
+        for (uint32 i = 0; i < n; ++i) {
+            check(batch[i].offset != Allocation::NO_SPACE, "highOccMixed alloc");
+            active[slots[i]] = batch[i];
+        }
+    }
+    for (auto b : active) pool.free(b);
+    check(pool.storageReport().totalFreeSpace == capacity, "highOccMixed free");
+    alloc.report("high_occ_mixed", "allocate");
+    release.report("high_occ_mixed", "free");
+}
+
+// Fragmented pool near capacity where requests fail with NO_SPACE.
+static void oomReject()
+{
+    constexpr uint32 n = 1024, holeSize = 256, guardSize = 16;
+    constexpr uint32 capacity = n * (holeSize + guardSize);
+    Allocator pool(capacity, 2 * n + 4);
+    Blocks holes(n), guards(n);
+    for (uint32 i = 0; i < n; ++i) {
+        holes[i] = pool.allocate(holeSize);
+        guards[i] = pool.allocate(guardSize);
+        check(holes[i].offset != Allocation::NO_SPACE && guards[i].offset != Allocation::NO_SPACE, "oomReject init");
+    }
+    for (auto h : holes) pool.free(h);
+    check(pool.storageReport().largestFreeRegion == holeSize, "oomReject report");
+
+    constexpr uint32 ops = 131072;
+    uint32 bad = 0;
+    Timing fail;
+    fail.batch(ops, [&] {
+        for (uint32 i = 0; i < ops; ++i) {
+            // Alternate between just above holeSize and very large requests.
+            uint32 req = (i & 1) ? (holeSize + 64u) : (1u << 24);
+            Allocation b = pool.allocate(req);
+            bad |= (b.offset != Allocation::NO_SPACE);
+        }
+    });
+    check(bad == 0, "oomReject fail");
+    fail.report("oom_reject", "allocate_fail");
 }
 
 // Place a live 1-byte guard between every pair of holes. The distinct case
@@ -107,7 +272,11 @@ static void mixed()
 // No wider bin can fit this many distinct blocks in a 32-bit pool.
 static void fragmented(bool distinct, bool exhausted = false)
 {
+#ifdef USE_16_BIT_NODE_INDICES
+    const uint32 n = distinct ? 16384 : 16384;
+#else
     const uint32 n = distinct ? 16384 : 32768;
+#endif
     const uint32 base = distinct ? 131072 : 64;
     const char* name = exhausted ? "distinct_full" : distinct ? "distinct" : "equal";
     std::mt19937 rng(424242);
@@ -168,6 +337,106 @@ static void fragmented(bool distinct, bool exhausted = false)
     alloc.report(name, "allocate");
     release.report(name, "free");
     merge.report(name, "merge_both");
+}
+
+// Duplicate sizes at slot exhaustion: 64 distinct sizes * 256 copies each = 16,384 holes.
+static void duplicateFull()
+{
+    constexpr uint32 distinctCount = 64, copies = 256, n = distinctCount * copies;
+    std::mt19937 rng(551234);
+    Blocks holes(n), guards(n), refill(n);
+    std::vector<uint32> sizes(n);
+    uint32 capacity = 0;
+    for (uint32 i = 0; i < n; ++i) {
+        sizes[i] = 131072u + (i % distinctCount) * 256u;
+        capacity += sizes[i] + 1;
+    }
+    // End with a bin boundary so the final block needs no split.
+    sizes.back() = 131072u;
+    capacity = 0;
+    for (uint32 i = 0; i < n; ++i) capacity += sizes[i] + 1;
+    std::shuffle(sizes.begin(), sizes.end() - 1, rng);
+    Allocator pool(capacity, 2 * n);
+    Timing alloc, release, merge;
+    for (uint32 round = 0; round < 131072 / n; ++round) {
+        pool.reset();
+        uint32 offset = 0;
+        for (uint32 i = 0; i < n; ++i) {
+            holes[i] = pool.allocate(sizes[i]);
+            guards[i] = pool.allocate(1);
+            check(holes[i].offset == offset && guards[i].offset == offset + sizes[i], "dupFull init");
+            offset += sizes[i] + 1;
+        }
+        std::shuffle(holes.begin(), holes.end(), rng);
+        release.batch(n, [&] {
+            for (auto b : holes) pool.free(b);
+        });
+        auto requests = sizes;
+        std::shuffle(requests.begin(), requests.end(), rng);
+        alloc.batch(n, [&] {
+            for (uint32 i = 0; i < n; ++i) refill[i] = pool.allocate(requests[i]);
+        });
+        for (uint32 i = 0; i < n; ++i) check(pool.allocationSize(refill[i]) == requests[i], "dupFull size");
+        for (auto b : refill) pool.free(b);
+        merge.batch(n / 2, [&] {
+            for (uint32 i = 0; i < n; i += 2) pool.free(guards[i]);
+        });
+        for (uint32 i = 1; i < n; i += 2) pool.free(guards[i]);
+        check(pool.storageReport().totalFreeSpace == capacity, "dupFull cleanup");
+    }
+    alloc.report("duplicate_full", "allocate");
+    release.report("duplicate_full", "free");
+    merge.report("duplicate_full", "merge_both");
+}
+
+// Strided sizes at slot exhaustion: 4,096 distinct sizes 4096 + i * 256.
+static void stridedFull()
+{
+    constexpr uint32 n = 4096;
+    std::mt19937 rng(774321);
+    Blocks holes(n), guards(n), refill(n);
+    std::vector<uint32> sizes(n);
+    uint32 capacity = 0;
+    for (uint32 i = 0; i < n; ++i) {
+        sizes[i] = 4096u + i * 256u;
+        capacity += sizes[i] + 1;
+    }
+    // End with a bin boundary so the final block needs no split.
+    std::swap(sizes.front(), sizes.back());
+    std::shuffle(sizes.begin(), sizes.end() - 1, rng);
+    Allocator pool(capacity, 2 * n);
+    Timing alloc, release, merge;
+    for (uint32 round = 0; round < 131072 / n; ++round) {
+        pool.reset();
+        uint32 offset = 0;
+        for (uint32 i = 0; i < n; ++i) {
+            holes[i] = pool.allocate(sizes[i]);
+            guards[i] = pool.allocate(1);
+            check(holes[i].offset == offset && guards[i].offset == offset + sizes[i], "stridedFull init");
+            offset += sizes[i] + 1;
+        }
+        std::shuffle(holes.begin(), holes.end(), rng);
+        release.batch(n, [&] {
+            for (auto b : holes) pool.free(b);
+        });
+        auto requests = sizes;
+        std::shuffle(requests.begin(), requests.end(), rng);
+        alloc.batch(n, [&] {
+            for (uint32 i = 0; i < n; ++i) refill[i] = pool.allocate(requests[i]);
+        });
+        for (uint32 i = 0; i < n; ++i) check(pool.allocationSize(refill[i]) == requests[i], "stridedFull size");
+        std::sort(refill.begin(), refill.end(), [](auto a, auto b) { return a.offset < b.offset; });
+        for (uint32 i = 0; i < n; ++i) check(refill[i].offset == guards[i].offset - sizes[i], "stridedFull off");
+        for (auto b : refill) pool.free(b);
+        merge.batch(n / 2, [&] {
+            for (uint32 i = 0; i < n; i += 2) pool.free(guards[i]);
+        });
+        for (uint32 i = 1; i < n; i += 2) pool.free(guards[i]);
+        check(pool.storageReport().totalFreeSpace == capacity, "stridedFull cleanup");
+    }
+    alloc.report("strided_full", "allocate");
+    release.report("strided_full", "free");
+    merge.report("strided_full", "merge_both");
 }
 
 // A 2B request always splits a 3B tail, then free removes the B remainder.
@@ -235,22 +504,33 @@ static void path(bool deep, bool exact)
 
 int main(int argc, char** argv)
 {
+    bool runExact = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "exact") == 0) runExact = true;
+    }
 #ifdef _WIN32
-    if (argc >= 2) {
+    if (argc >= 2 && std::strcmp(argv[1], "exact") != 0) {
         DWORD_PTR mask, systemMask;
         check(GetProcessAffinityMask(GetCurrentProcess(), &mask, &systemMask));
         check(mask == (DWORD_PTR(1) << std::atoi(argv[1])));
     }
 #endif
     linear();
+    linearFifo();
+    linearRandom();
     mixed();
+    realisticGpu();
+    highOccMixed();
+    oomReject();
     fragmented(false);
     fragmented(true);
     path(false, false);
     path(true, false);
     // The original checkout rejects all requests at the node limit.
-    if (argc > 2) {
+    if (runExact) {
         path(true, true);
         fragmented(true, true);
+        duplicateFull();
+        stridedFull();
     }
 }
